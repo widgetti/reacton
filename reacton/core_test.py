@@ -4626,3 +4626,25 @@ def test_find_elements_dag_and_container_adder():
     adder2.add(inner)
     adder2.add(outer)
     assert adder2.collect() == [outer]
+
+
+def test_component_context_lazy_containers():
+    ctx = core.ComponentContext()
+    assert ctx._state_metadata is None
+    assert ctx._memo is None
+    assert ctx._user_contexts is None
+    assert ctx._user_contexts_prev is None
+    assert ctx._context_listeners is None
+    assert ctx._fast_stale_effects_cleaned is None
+
+    # Properties materialize lazily on demand
+    ctx.memo.append(("v", []))
+    ctx.user_contexts["k"] = 1  # type: ignore[index]
+    ctx.context_listeners["k"].add(lambda: None)  # type: ignore[index]
+    ctx.state_metadata["s"] = 3
+    ctx.fast_stale_effects_cleaned.add("/0/")
+    assert len(ctx.memo) == 1
+    assert ctx.user_contexts["k"] == 1  # type: ignore[index]
+    assert len(ctx.context_listeners["k"]) == 1  # type: ignore[index]
+    assert ctx.state_metadata["s"] == 3
+    assert "/0/" in ctx.fast_stale_effects_cleaned

@@ -1097,11 +1097,14 @@ class UserContext(Generic[T]):
         rc = _get_render_context()
         context = rc.context
         assert context is not None
-        prev = context.user_contexts_prev.get(self, self._default_value)
+        prev_map = context._user_contexts_prev
+        prev = prev_map.get(self, self._default_value) if prev_map is not None else self._default_value
         context.user_contexts[self] = obj
         if not utils.equals(prev, obj):
-            for listener in context.context_listeners.get(self, []):
-                listener()
+            listeners_map = context._context_listeners
+            if listeners_map is not None:
+                for listener in listeners_map.get(self, ()):
+                    listener()
 
     def get(self):
         """Convenience method to get the context value, same as get_context"""
@@ -1134,8 +1137,9 @@ def get_context(user_context: UserContext[T]) -> T:
     # we need to walk up the context tree to find the nearest
     # ancestor that has the context we are looking for.
     while value is None and context is not None:
-        if user_context in context.user_contexts:
-            value = context.user_contexts.get(user_context)
+        user_contexts = context._user_contexts
+        if user_contexts is not None and user_context in user_contexts:
+            value = user_contexts.get(user_context)
             break
         else:
             context = context.parent
@@ -1160,8 +1164,9 @@ def use_context(user_context: UserContext[T]) -> T:
     # we need to walk up the context tree to find the nearest
     # ancestor that has the context we are looking for.
     while value is None and context is not None:
-        if user_context in context.user_contexts:
-            value = context.user_contexts.get(user_context)
+        user_contexts = context._user_contexts
+        if user_contexts is not None and user_context in user_contexts:
+            value = user_contexts.get(user_context)
             break
         else:
             context = context.parent
@@ -1236,16 +1241,16 @@ class ComponentContext:
 
     # hooks data
     state: Dict = field(default_factory=dict)
-    state_metadata: Dict = field(default_factory=dict)
+    _state_metadata: Optional[Dict] = field(default=None, repr=False)
     state_index = 0
     effects: List["Effect"] = field(default_factory=list)
     effect_index = 0
-    memo: List[Any] = field(default_factory=list)
+    _memo: Optional[List[Any]] = field(default=None, repr=False)
     memo_index = 0
     # for provide/use_context
-    user_contexts: Dict["UserContext", Any] = field(default_factory=dict)
-    user_contexts_prev: Dict["UserContext", Any] = field(default_factory=dict)
-    context_listeners: Dict["UserContext", Set[Callable]] = field(default_factory=lambda: defaultdict(set))
+    _user_contexts: Optional[Dict["UserContext", Any]] = field(default=None, repr=False)
+    _user_contexts_prev: Optional[Dict["UserContext", Any]] = field(default=None, repr=False)
+    _context_listeners: Optional[Dict["UserContext", Set[Callable]]] = field(default=None, repr=False)
 
     # to track key collisions, and remove unused elements
     used_keys: Set[str] = field(default_factory=set)
@@ -1261,7 +1266,7 @@ class ComponentContext:
     # point where the default renderer removes stale elements, while widget
     # closing stays deferred to the fast renderer's stale sweep.
     fast_stale_effect_keys: Optional[List[str]] = None
-    fast_stale_effects_cleaned: Set[str] = field(default_factory=set)
+    _fast_stale_effects_cleaned: Optional[Set[str]] = field(default=None, repr=False)
 
     # elements created in this context go there
     owns: Set[Element] = field(default_factory=set)
@@ -1277,6 +1282,66 @@ class ComponentContext:
     exception_handler: bool = False
 
     context_managers: List[ContextManager] = field(default_factory=list)
+
+    @property
+    def state_metadata(self) -> Dict:
+        if self._state_metadata is None:
+            self._state_metadata = {}
+        return self._state_metadata
+
+    @state_metadata.setter
+    def state_metadata(self, value: Dict) -> None:
+        self._state_metadata = value
+
+    @property
+    def memo(self) -> List[Any]:
+        if self._memo is None:
+            self._memo = []
+        return self._memo
+
+    @memo.setter
+    def memo(self, value: List[Any]) -> None:
+        self._memo = value
+
+    @property
+    def user_contexts(self) -> Dict["UserContext", Any]:
+        if self._user_contexts is None:
+            self._user_contexts = {}
+        return self._user_contexts
+
+    @user_contexts.setter
+    def user_contexts(self, value: Dict["UserContext", Any]) -> None:
+        self._user_contexts = value
+
+    @property
+    def user_contexts_prev(self) -> Dict["UserContext", Any]:
+        if self._user_contexts_prev is None:
+            self._user_contexts_prev = {}
+        return self._user_contexts_prev
+
+    @user_contexts_prev.setter
+    def user_contexts_prev(self, value: Dict["UserContext", Any]) -> None:
+        self._user_contexts_prev = value
+
+    @property
+    def context_listeners(self) -> Dict["UserContext", Set[Callable]]:
+        if self._context_listeners is None:
+            self._context_listeners = defaultdict(set)
+        return self._context_listeners
+
+    @context_listeners.setter
+    def context_listeners(self, value: Dict["UserContext", Set[Callable]]) -> None:
+        self._context_listeners = value
+
+    @property
+    def fast_stale_effects_cleaned(self) -> Set[str]:
+        if self._fast_stale_effects_cleaned is None:
+            self._fast_stale_effects_cleaned = set()
+        return self._fast_stale_effects_cleaned
+
+    @fast_stale_effects_cleaned.setter
+    def fast_stale_effects_cleaned(self, value: Set[str]) -> None:
+        self._fast_stale_effects_cleaned = value
 
 
 TEffect = TypeVar("TEffect", bound="Effect")
@@ -1309,19 +1374,19 @@ def _teardown_component_context(context: ComponentContext):
     context.widgets = {}
     context.element_to_widget = {}
     context.state = {}
-    context.state_metadata = {}
+    context._state_metadata = None
     context.effects = []
-    context.memo = []
-    context.user_contexts = {}
-    context.user_contexts_prev = {}
-    context.context_listeners = defaultdict(set)
+    context._memo = None
+    context._user_contexts = None
+    context._user_contexts_prev = None
+    context._context_listeners = None
     context.used_keys = set()
     context.owns = set()
     context.exceptions_self = []
     context.exceptions_children = []
     context.context_managers = []
     context.fast_stale_effect_keys = None
-    context.fast_stale_effects_cleaned = set()
+    context._fast_stale_effects_cleaned = None
 
 
 def _collect_component_contexts(root: ComponentContext) -> Dict[int, ComponentContext]:
@@ -2135,7 +2200,7 @@ class _RenderContext:
                     context.state_index = 0
                     context.effect_index = 0
                     context.memo_index = 0
-                    context.user_contexts = {}
+                    context._user_contexts = None
                     context.exception_handler = False
                     # we reset if before calling the component
                     # which might set it to true again
@@ -2199,9 +2264,10 @@ class _RenderContext:
                             f"(in element/component: {el}/{el.component}). "
                             "Are you using conditional hooks?"
                         )
-                    if not ((context.memo_index == len(context.memo)) or (context.exceptions_self and context.memo_index <= len(context.memo))):
+                    memo_len = len(context._memo) if context._memo is not None else 0
+                    if not ((context.memo_index == memo_len) or (context.exceptions_self and context.memo_index <= memo_len)):
                         raise RuntimeError(
-                            f"Previously render had {len(context.memo)} calls to use_memo, this run {context.memo_index} "
+                            f"Previously render had {memo_len} calls to use_memo, this run {context.memo_index} "
                             f"(in element/component: {el}/{el.component}). "
                             "Are you using conditional hooks?"
                         )
@@ -2217,7 +2283,7 @@ class _RenderContext:
                 context.children_next = {k: v for k, v in context.children_next.items() if k in context.used_keys}
                 # same for elements
                 context.elements_next = {k: v for k, v in context.elements_next.items() if k in context.used_keys}
-                context.user_contexts_prev = context.user_contexts
+                context._user_contexts_prev = context._user_contexts
             finally:
                 assert context.parent is parent_context
                 self.context = context.parent
@@ -2745,7 +2811,8 @@ class _RenderContextFast(_RenderContext):
             # everything else is stale and gets removed during reconciliation
             context.used_keys.clear()
             context.fast_stale_effect_keys = None
-            context.fast_stale_effects_cleaned.clear()
+            if context._fast_stale_effects_cleaned is not None:
+                context._fast_stale_effects_cleaned.clear()
 
         el = element
         key = el._key
@@ -2859,7 +2926,7 @@ class _RenderContextFast(_RenderContext):
                 context.state_index = 0
                 context.effect_index = 0
                 context.memo_index = 0
-                context.user_contexts = {}
+                context._user_contexts = None
                 context.exception_handler = False
                 # we reset it before calling the component function,
                 # which might set it to true again
@@ -2918,9 +2985,10 @@ class _RenderContextFast(_RenderContext):
                         f"(in element/component: {el}/{el.component}). "
                         "Are you using conditional hooks?"
                     )
-                if not ((context.memo_index == len(context.memo)) or (context.exceptions_self and context.memo_index <= len(context.memo))):
+                memo_len = len(context._memo) if context._memo is not None else 0
+                if not ((context.memo_index == memo_len) or (context.exceptions_self and context.memo_index <= memo_len)):
                     raise RuntimeError(
-                        f"Previously render had {len(context.memo)} calls to use_memo, this run {context.memo_index} "
+                        f"Previously render had {memo_len} calls to use_memo, this run {context.memo_index} "
                         f"(in element/component: {el}/{el.component}). "
                         "Are you using conditional hooks?"
                     )
@@ -2938,7 +3006,7 @@ class _RenderContextFast(_RenderContext):
                 del context.children_next[unused]
             for unused in [k for k in context.elements_next if k not in used_keys]:
                 del context.elements_next[unused]
-            context.user_contexts_prev = context.user_contexts
+            context._user_contexts_prev = context._user_contexts
         finally:
             assert context.parent is parent_context
             self.context = parent_context
@@ -3197,7 +3265,8 @@ class _RenderContextFast(_RenderContext):
         try:
             while context.fast_stale_effect_keys:
                 stale_key = context.fast_stale_effect_keys.pop()
-                if stale_key not in context.elements or stale_key in context.fast_stale_effects_cleaned:
+                cleaned = context._fast_stale_effects_cleaned
+                if stale_key not in context.elements or (cleaned is not None and stale_key in cleaned):
                     continue
                 self.context = context
                 el = context.elements[stale_key]
@@ -3219,7 +3288,8 @@ class _RenderContextFast(_RenderContext):
         assert key is not None
         context = self.context
         assert context is not None
-        if key in context.fast_stale_effects_cleaned:
+        cleaned = context._fast_stale_effects_cleaned
+        if cleaned is not None and key in cleaned:
             return
         if self._keep_keyed_child(context, el, key):
             return
