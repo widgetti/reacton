@@ -1,3 +1,4 @@
+import contextlib
 import gc
 import inspect
 import sys
@@ -4648,3 +4649,86 @@ def test_component_context_lazy_containers():
     assert len(ctx.context_listeners["k"]) == 1  # type: ignore[index]
     assert ctx.state_metadata["s"] == 3
     assert "/0/" in ctx.fast_stale_effects_cleaned
+
+
+def test_widget_adapter_lifecycle_and_fallback():
+    events: List[str] = []
+
+    class DummyFastWidget:
+        __slots__ = ("children", "closed")
+
+        def __init__(self, children: Any = ()):
+            self.children = list(children)
+            self.closed = False
+
+    class TestAdapter:
+        def create_widget(self, el, kwargs):
+            if el.component.widget is widgets.VBox:
+                w_obj = DummyFastWidget(kwargs.get("children", ()))
+                events.append(f"create:{len(w_obj.children)}")
+                return w_obj, set()
+            return None  # fall back to stock widget creation
+
+        def owns_widget(self, widget):
+            return isinstance(widget, DummyFastWidget)
+
+        def update_widget(self, el, widget, el_prev, kwargs):
+            widget.children = list(kwargs.get("children", ()))
+            events.append(f"update:{len(widget.children)}")
+
+        def cleanup_callbacks(self, el, widget):
+            events.append(f"cleanup:{len(widget.children)}")
+
+        def close_widget(self, el, widget):
+            widget.closed = True
+            events.append(f"close:{len(widget.children)}")
+
+        @contextlib.contextmanager
+        def render_scope(self, rc):
+            events.append("scope_enter")
+            try:
+                yield
+            finally:
+                events.append("scope_exit")
+
+    adapter = TestAdapter()
+    prev = core.set_widget_adapter(adapter)
+    assert core.get_widget_adapter() is adapter
+    try:
+        set_count = None
+
+        @react.component
+        def App():
+            nonlocal set_count
+            count, set_count = react.use_state(1)
+            return w.VBox(children=[w.Button(description=str(i)) for i in range(count)], on_children=lambda _v: None)
+
+        root, rc = react.render_fixed(App(), handle_error=False)
+        assert isinstance(root, DummyFastWidget)
+        assert len(root.children) == 1
+        assert isinstance(root.children[0], widgets.Button)
+        assert set_count is not None
+        set_count(2)
+        assert len(root.children) == 2
+        rc.close()
+        assert root.closed
+        assert events == [
+            "scope_enter",
+            "create:1",
+            "scope_exit",
+            "scope_enter",
+            "update:2",
+            "scope_exit",
+            "cleanup:2",
+            "close:2",
+        ]
+
+        # Same-element rerender with on_* listener must not call widget.has_trait on proxy
+        same_el = w.VBox(children=[w.Button(description="x")], on_children=lambda _v: None)
+        root2, rc2 = react.render_fixed(same_el, handle_error=False)
+        rc2.render(same_el)
+        rc2.close()
+        assert root2.closed
+    finally:
+        core.set_widget_adapter(prev)
+        assert core.get_widget_adapter() is prev

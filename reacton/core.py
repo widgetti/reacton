@@ -190,6 +190,44 @@ def close_widget(widget: widgets.Widget):
 _SCALARS = (str, int, float, bool, bytes, complex, type(None))
 
 
+class WidgetAdapter(Protocol):
+    """Optional hook for custom widget lifecycle management (e.g. lightweight proxy widgets).
+
+    The adapter is expected to remain registered for the lifetime of any render contexts
+    that hold adapter-owned widgets. ``render_scope`` wraps ``render()`` passes;
+    ``close()`` runs outside ``render_scope``. Adapter-owned widgets are exempt from
+    native ipywidgets ``comm`` / ``Widget.widgets`` assertions on removal, but must still
+    satisfy any interfaces expected by callers that receive them (e.g. parent widgets,
+    ``get_widget``, or ``ipyvue.use_event``).
+    """
+
+    def create_widget(self, el: "Element", kwargs: Dict[str, Any]) -> Optional[Tuple[Any, Set[str]]]: ...
+
+    def owns_widget(self, widget: Any) -> bool: ...
+
+    def update_widget(self, el: "Element", widget: Any, el_prev: "Element", kwargs: Dict[str, Any]) -> None: ...
+
+    def cleanup_callbacks(self, el: "Element", widget: Any) -> None: ...
+
+    def close_widget(self, el: "Element", widget: Any) -> None: ...
+
+    def render_scope(self, rc: "_RenderContext") -> ContextManager[None]: ...
+
+
+_widget_adapter: Optional[WidgetAdapter] = None
+
+
+def get_widget_adapter() -> Optional[WidgetAdapter]:
+    return _widget_adapter
+
+
+def set_widget_adapter(adapter: Optional[WidgetAdapter]) -> Optional[WidgetAdapter]:
+    global _widget_adapter
+    prev = _widget_adapter
+    _widget_adapter = adapter
+    return prev
+
+
 def _break_widget_self_references(widget: widgets.Widget):
     """Let a closed widget be freed by refcounting, not only by a gc.
 
@@ -202,7 +240,8 @@ def _break_widget_self_references(widget: widgets.Widget):
     callbacks = getattr(getattr(widget, "_msg_callbacks", None), "callbacks", None)
     if isinstance(callbacks, list):
         callbacks.clear()
-    class_list = widget.__dict__.get("class_list")
+    widget_dict = getattr(widget, "__dict__", None)
+    class_list = widget_dict.get("class_list") if widget_dict is not None else None
     if class_list is not None and getattr(class_list, "obj", None) is widget:
         # keep class_list working for whoever still holds the widget
         class_list.obj = weakref.proxy(widget)
@@ -311,6 +350,9 @@ def _widget_holds_values(widget: widgets.Widget, kwargs: Dict[str, Any]) -> bool
     and no argument was dropped. Compares by identity, where a list and a tuple with the
     same items count as the same (a Tuple trait stores a list as a tuple).
     """
+    adapter = _widget_adapter
+    if adapter is not None and adapter.owns_widget(widget):
+        return False
     for name, value in kwargs.items():
         if name.startswith("on_") and not widget.has_trait(name):
             continue
@@ -523,6 +565,10 @@ class Element(Generic[W]):
         return normal_kwargs, listeners
 
     def _close_widget(self, widget: widgets.Widget):
+        adapter = _widget_adapter
+        if adapter is not None and adapter.owns_widget(widget):
+            adapter.close_widget(self, widget)
+            return
         close_widget(widget)
         try:
             delattr(widget, "hold_trait_notifications")
@@ -531,6 +577,11 @@ class Element(Generic[W]):
 
     def _create_widget(self, kwargs):
         # we can't use our own kwarg, since that contains elements, not widgets
+        adapter = _widget_adapter
+        if adapter is not None:
+            result = adapter.create_widget(self, kwargs)
+            if result is not None:
+                return result
         kwargs, listeners = self._split_kwargs(kwargs)
         assert isinstance(self.component, ComponentWidget)
         rc = get_render_context(required=True)
@@ -561,6 +612,10 @@ class Element(Generic[W]):
         assert isinstance(self.component, ComponentWidget)
         assert isinstance(el_prev.component, ComponentWidget)
         assert same_component(self.component, el_prev.component)
+        adapter = _widget_adapter
+        if adapter is not None and adapter.owns_widget(widget):
+            adapter.update_widget(self, widget, el_prev, kwargs)
+            return
         # used_kwargs, _ = el_prev.split_kwargs(el_prev.kwargs)
         args = self.component.widget.class_trait_names()
         with widget.hold_sync(), suppress_events():
@@ -619,6 +674,10 @@ class Element(Generic[W]):
             logger.error("Could not remove event listener %r from %r", name, widget)
 
     def _cleanup_callbacks(self, widget: widgets.Widget):
+        adapter = _widget_adapter
+        if adapter is not None and adapter.owns_widget(widget):
+            adapter.cleanup_callbacks(self, widget)
+            return
         args = self._get_widget_args()
         for name, value in self.kwargs.items():
             if name.startswith("on_") and name not in args and value is not None:
@@ -1838,6 +1897,13 @@ class _RenderContext:
         # deadlock). So we first mark the request, then only try the lock. When another thread holds
         # it, that thread renders the request: it takes _element_next at the start of each pass, and
         # looks at _rerender_needed again after it released the lock (below).
+        adapter = _widget_adapter
+        if adapter is not None:
+            with adapter.render_scope(self):
+                widget, rendered = self._render_once(element, container)
+                while rendered and self._rerender_needed and not self._is_rendering and self._batch_counter.current() == 0:
+                    widget, rendered = self._render_once(None, container)
+                return widget
         widget, rendered = self._render_once(element, container)
         # A request from another thread (a setter, update(), render()) sets _rerender_needed, and leaves
         # the render to us while we render or hold the render lock. We released the lock, and look again
@@ -2669,15 +2735,18 @@ class _RenderContext:
             else:
                 widget = context.widgets[key]
             if widget is not None:
-                assert widget.comm is not None
-                assert widget.model_id in _get_widgets_dict()
-
-                for orphan in self._orphans.get(widget.model_id, set()):
-                    orphan_widget = _get_widgets_dict().get(orphan)
-                    if orphan_widget:
-                        close_widget(orphan_widget)
-                if widget.model_id in self._orphans:
-                    del self._orphans[widget.model_id]
+                adapter = _widget_adapter
+                if adapter is None or not adapter.owns_widget(widget):
+                    assert widget.comm is not None
+                    assert widget.model_id in _get_widgets_dict()
+                if self._orphans:
+                    model_id = getattr(widget, "model_id", None)
+                    if model_id is not None and model_id in self._orphans:
+                        for orphan in self._orphans[model_id]:
+                            orphan_widget = _get_widgets_dict().get(orphan)
+                            if orphan_widget:
+                                close_widget(orphan_widget)
+                        del self._orphans[model_id]
                 el._cleanup_callbacks(widget)
                 el._close_widget(widget)
         if el.is_shared:
@@ -3389,13 +3458,18 @@ class _RenderContextFast(_RenderContext):
             self._visit_children(el, key, parent_key, self._remove_element)
             widget = self._shared_widgets[el] if el.is_shared else context.widgets[key]
             if widget is not None:
-                assert widget.comm is not None
-                assert widget.model_id in _get_widgets_dict()
-                for orphan in self._orphans.get(widget.model_id, set()):
-                    orphan_widget = _get_widgets_dict().get(orphan)
-                    if orphan_widget:
-                        close_widget(orphan_widget)
-                self._orphans.pop(widget.model_id, None)
+                adapter = _widget_adapter
+                if adapter is None or not adapter.owns_widget(widget):
+                    assert widget.comm is not None
+                    assert widget.model_id in _get_widgets_dict()
+                if self._orphans:
+                    model_id = getattr(widget, "model_id", None)
+                    if model_id is not None and model_id in self._orphans:
+                        for orphan in self._orphans[model_id]:
+                            orphan_widget = _get_widgets_dict().get(orphan)
+                            if orphan_widget:
+                                close_widget(orphan_widget)
+                        del self._orphans[model_id]
                 el._cleanup_callbacks(widget)
                 el._close_widget(widget)
         if el.is_shared:
