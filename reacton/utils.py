@@ -3,13 +3,18 @@ import inspect
 import sys
 import threading
 import types
-from typing import Callable, TypeVar, cast
+from typing import Any, Callable, TypeVar, cast
 
 import ipywidgets as widgets
 import typing_extensions
 
 P = typing_extensions.ParamSpec("P")
 T = TypeVar("T")
+
+_MISSING = object()
+_PRIMITIVES = (str, int, float, bool, bytes)
+_Element: Any = None
+_same_component: Any = None
 
 
 def without_default(func: Callable, kwargs):
@@ -37,15 +42,51 @@ def wrap(mod, globals):
 
 
 def equals(a, b):
-    from reacton.core import Element, same_component
+    global _Element, _same_component
 
     if a is b:
         return True
-    # ignore E721 for now
-    if type(a) != type(b):  # noqa: E721 # is this always true? after a == b failed?
+    ta = type(a)
+    if ta is not type(b):
         return False
-    if isinstance(a, Element):
-        return same_component(a.component, b.component) and equals(a.args, b.args) and equals(a.kwargs, b.kwargs)
+    if ta in _PRIMITIVES:
+        return bool(a == b)
+    if ta is list or ta is tuple:
+        if len(a) != len(b):
+            return False
+        for x, y in zip(a, b):
+            if x is y:
+                continue
+            tx = type(x)
+            if tx is type(y) and tx in _PRIMITIVES:
+                if x != y:
+                    return False
+            elif not equals(x, y):
+                return False
+        return True
+    if ta is dict:
+        if len(a) != len(b):
+            return False
+        for key, va in a.items():
+            vb = b.get(key, _MISSING)
+            if vb is _MISSING:
+                return False
+            if va is vb:
+                continue
+            tv = type(va)
+            if tv is type(vb) and tv in _PRIMITIVES:
+                if va != vb:
+                    return False
+            elif not equals(va, vb):
+                return False
+        return True
+    if _Element is None:
+        from reacton.core import Element as _El, same_component as _sc
+
+        _same_component = _sc
+        _Element = _El
+    if isinstance(a, _Element):
+        return _same_component(a.component, b.component) and equals(a.args, b.args) and equals(a.kwargs, b.kwargs)
     elif isinstance(a, types.FunctionType) and isinstance(b, types.FunctionType):
         if a.__code__ != b.__code__:
             return False

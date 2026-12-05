@@ -131,6 +131,30 @@ def test_equals():
     assert equals(el1, el2)
     assert not equals(el1, el3)
 
+    # ValueElement (Element subclass), NaN, and container subclasses
+    s1 = w.IntSlider(value=5)
+    s2 = w.IntSlider(value=5)
+    s3 = w.IntSlider(value=6)
+    assert equals(s1, s2)
+    assert not equals(s1, s3)
+
+    nan1, nan2 = float("nan"), float("nan")
+    assert equals(nan1, nan1)
+    assert not equals(nan1, nan2)
+    assert not equals([nan1], [nan2])
+    assert not equals({"x": nan1}, {"x": nan2})
+
+    class MyList(list):
+        pass
+
+    class MyDict(dict):
+        pass
+
+    assert equals(MyList([1, 2]), MyList([1, 2]))
+    assert not equals(MyList([1, 2]), [1, 2])
+    assert equals(MyDict(a=1), MyDict(a=1))
+    assert not equals(MyDict(a=1), {"a": 1})
+
 
 def test_import_item():
     assert import_item("sys.modules") is sys.modules
