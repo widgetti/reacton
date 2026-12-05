@@ -2624,32 +2624,69 @@ class _RenderContext:
             del context.element_to_widget[el]
         del context.elements[key]
 
+    def _visit_children_only(self, value: Any, key: str, parent_key: str, f: Callable):
+        tv = type(value)
+        if tv in _SCALARS:
+            return
+        if tv is Element or isinstance(value, Element):
+            f(value, key, parent_key)
+        elif tv is list or tv is tuple or isinstance(value, (list, tuple)):
+            for index, v in enumerate(value):
+                if type(v) not in _SCALARS:
+                    self._visit_children_only(v, f"{key}{index}/", parent_key, f)
+        elif tv is dict or isinstance(value, dict):
+            for k, v in value.items():
+                if type(v) not in _SCALARS:
+                    self._visit_children_only(v, f"{key}{k}/", parent_key, f)
+
     def _visit_children(self, el: Element, default_key: str, parent_key: str, f: Callable):
         assert self.context is not None
         key = el._key
         if key is None:
             key = default_key
         assert key is not None
-        self._visit_children_values(el.kwargs, key, parent_key, f)
-        self._visit_children_values(el.args, key, parent_key, f)
+        if el.kwargs:
+            self._visit_children_only(el.kwargs, key, parent_key, f)
+        if el.args:
+            self._visit_children_only(el.args, key, parent_key, f)
 
     def _visit_children_values(self, value: Any, key: str, parent_key: str, f: Callable):
-        if isinstance(value, Element):
+        tv = type(value)
+        if tv in _SCALARS:
+            return value
+        if tv is Element or isinstance(value, Element):
             return f(value, key, parent_key)
-        elif isinstance(value, (list, tuple)):
-            was_tuple = isinstance(value, tuple)
+        elif tv is list or tv is tuple or isinstance(value, (list, tuple)):
+            was_tuple = tv is tuple or isinstance(value, tuple)
+            if was_tuple:
+                changed = False
+                values: List[Any] = []
+                for index, v in enumerate(value):
+                    if type(v) in _SCALARS:
+                        values.append(v)
+                    else:
+                        new_value = self._visit_children_values(v, f"{key}{index}/", parent_key, f)
+                        if isinstance(new_value, FragmentWidget):
+                            changed = True
+                            values.extend(new_value.children)
+                        else:
+                            if new_value is not v:
+                                changed = True
+                            values.append(new_value)
+                return tuple(values) if changed else value
             values = []
             for index, v in enumerate(value):
-                new_value = self._visit_children_values(v, f"{key}{index}/", parent_key, f)
-                if isinstance(new_value, FragmentWidget):
-                    values.extend(new_value.children)
+                if type(v) in _SCALARS:
+                    values.append(v)
                 else:
-                    values.append(new_value)
-            if was_tuple:
-                return tuple(values)
+                    new_value = self._visit_children_values(v, f"{key}{index}/", parent_key, f)
+                    if isinstance(new_value, FragmentWidget):
+                        values.extend(new_value.children)
+                    else:
+                        values.append(new_value)
             return values
-        elif isinstance(value, dict):
-            return {k: self._visit_children_values(v, f"{key}{k}/", parent_key, f) for k, v in value.items()}
+        elif tv is dict or isinstance(value, dict):
+            return {k: v if type(v) in _SCALARS else self._visit_children_values(v, f"{key}{k}/", parent_key, f) for k, v in value.items()}
         else:
             return value
 
@@ -3306,27 +3343,10 @@ class _RenderContextFast(_RenderContext):
         if key is None:
             key = default_key
         assert key is not None
-        self._visit_children_values(el.kwargs, key, parent_key, f)
-        self._visit_children_values(el.args, key, parent_key, f)
-
-    def _visit_children_values(self, value: Any, key: str, parent_key: str, f: Callable):
-        if isinstance(value, Element):
-            return f(value, key, parent_key)
-        elif isinstance(value, (list, tuple)):
-            values = []
-            for index, v in enumerate(value):
-                new_value = self._visit_children_values(v, f"{key}{index}/", parent_key, f)
-                if isinstance(new_value, FragmentWidget):
-                    values.extend(new_value.children)
-                else:
-                    values.append(new_value)
-            if isinstance(value, tuple):
-                return tuple(values)
-            return values
-        elif isinstance(value, dict):
-            return {k: self._visit_children_values(v, f"{key}{k}/", parent_key, f) for k, v in value.items()}
-        else:
-            return value
+        if el.kwargs:
+            self._visit_children_only(el.kwargs, key, parent_key, f)
+        if el.args:
+            self._visit_children_only(el.args, key, parent_key, f)
 
     def _render_arguments(self, el: Element, key: str, parent_key: str):
         """Render the elements in the arguments of a widget element or a shared element."""
