@@ -4598,3 +4598,31 @@ def test_create_widget_does_not_wrap_a_function_per_widget():
         assert changes == []
     assert changes == [42]
     rc.close()
+
+
+def test_find_elements_dag_and_container_adder():
+    # Deep shared DAG must stay O(N), not exponential
+    el = w.Button(description="leaf")
+    for _ in range(30):
+        el = w.VBox(children=[el, el])
+    found = core.find_elements(el)
+    assert len(found) == 31
+
+    # Cyclic container must terminate rather than loop forever
+    cyclic: List[Any] = [w.Button(description="in-cycle")]
+    cyclic.append(cyclic)
+    assert len(core.find_elements(cyclic)) == 1
+
+    # Single-child ContainerAdder bypass + nested children deduplication
+    parent = w.VBox()
+    adder = core.ContainerAdder(parent, "children")
+    single = w.Button(description="only")
+    adder.add(single)
+    assert adder.collect() == [single]
+
+    inner = w.IntSlider(value=1)
+    outer = w.VBox(children=[inner])
+    adder2 = core.ContainerAdder(parent, "children")
+    adder2.add(inner)
+    adder2.add(outer)
+    assert adder2.collect() == [outer]

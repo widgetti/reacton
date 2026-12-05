@@ -187,6 +187,9 @@ def close_widget(widget: widgets.Widget):
         logger.warning("Widget %r does not have a close method, possibly a close trait was added", widget)
 
 
+_SCALARS = (str, int, float, bool, bytes, complex, type(None))
+
+
 def _break_widget_self_references(widget: widgets.Widget):
     """Let a closed widget be freed by refcounting, not only by a gc.
 
@@ -666,26 +669,41 @@ FuncT = TypeVar("FuncT", bound=Callable[..., Element])
 
 
 def find_elements(value: Union[Element, List, Tuple, Dict]) -> Set[Element]:
-    if isinstance(value, Element):
-        el = value
-        elements = {el}
-        if not isinstance(el.kwargs, dict):
-            raise RuntimeError("keyword arguments for {el} should be a dict, not {el.kwargs}")
-        elements |= find_elements(el.args)
-        elements |= find_elements(el.kwargs)
-        return elements
-    elif isinstance(value, (tuple, list)):
-        elements = set()
-        for child in value:
-            if isinstance(child, (Element, tuple, list, dict)):
-                elements |= find_elements(child)
-        return elements
-    elif isinstance(value, dict):
-        elements = set()
-        for child in value.values():
-            if isinstance(child, (Element, tuple, list, dict)):
-                elements |= find_elements(child)
-        return elements
+    elements: Set[Element] = set()
+    seen_containers: Set[int] = set()
+    stack: List[Any] = [value]
+    while stack:
+        cur = stack.pop()
+        tc = type(cur)
+        if tc in _SCALARS:
+            continue
+        if tc is Element or isinstance(cur, Element):
+            if cur in elements:
+                continue
+            elements.add(cur)
+            if not isinstance(cur.kwargs, dict):
+                raise RuntimeError(f"keyword arguments for {cur} should be a dict, not {cur.kwargs}")
+            if cur.args:
+                stack.append(cur.args)
+            if cur.kwargs:
+                stack.append(cur.kwargs)
+        elif tc is list or tc is tuple or isinstance(cur, (list, tuple)):
+            cid = id(cur)
+            if cid in seen_containers:
+                continue
+            seen_containers.add(cid)
+            for child in cur:
+                if type(child) not in _SCALARS:
+                    stack.append(child)
+        elif tc is dict or isinstance(cur, dict):
+            cid = id(cur)
+            if cid in seen_containers:
+                continue
+            seen_containers.add(cid)
+            for child in cur.values():
+                if type(child) not in _SCALARS:
+                    stack.append(child)
+    return elements
 
 
 class ContainerAdder(Generic[W]):
@@ -698,11 +716,15 @@ class ContainerAdder(Generic[W]):
         self.created.append(el)
 
     def collect(self):
-        children = set()
+        if len(self.created) <= 1:
+            return list(self.created)
+        children: Set[Element] = set()
         for el in self.created:
-            children |= find_elements(el) - {el}
-        top_level = [k for k in self.created if k not in children]
-        return top_level
+            if el not in children:
+                found = find_elements(el)
+                found.discard(el)
+                children |= found
+        return [k for k in self.created if k not in children]
 
 
 class ComponentWidget(Component):
