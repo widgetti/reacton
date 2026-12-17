@@ -199,6 +199,10 @@ class WidgetAdapter(Protocol):
     native ipywidgets ``comm`` / ``Widget.widgets`` assertions on removal, but must still
     satisfy any interfaces expected by callers that receive them (e.g. parent widgets,
     ``get_widget``, or ``ipyvue.use_event``).
+
+    Adapters may also implement optional inspection hooks used by ``reacton.find``:
+    ``widget_class(widget) -> type``, ``widget_keys(widget) -> Iterable[str]``, and
+    ``widget_repr_keys(widget) -> Iterable[str]``.
     """
 
     def create_widget(self, el: "Element", kwargs: Dict[str, Any]) -> Optional[Tuple[Any, Set[str]]]: ...
@@ -226,6 +230,14 @@ def set_widget_adapter(adapter: Optional[WidgetAdapter]) -> Optional[WidgetAdapt
     prev = _widget_adapter
     _widget_adapter = adapter
     return prev
+
+
+def _set_widget_meta(widget: Any, meta: Dict[str, Any]) -> None:
+    try:
+        widget._react_meta = meta
+    except AttributeError:
+        # Legacy WidgetAdapter proxies (e.g. __slots__ objects) may not accept _react_meta.
+        pass
 
 
 def _break_widget_self_references(widget: widgets.Widget):
@@ -581,6 +593,8 @@ class Element(Generic[W]):
         if adapter is not None:
             result = adapter.create_widget(self, kwargs)
             if result is not None:
+                if self._meta:
+                    _set_widget_meta(result[0], dict(self._meta))
                 return result
         kwargs, listeners = self._split_kwargs(kwargs)
         assert isinstance(self.component, ComponentWidget)
@@ -2432,8 +2446,9 @@ class _RenderContext:
                     # merge the component root level meta dict with the component meta dict
                     # for instance if we do
                     # SomeComonent().meta(name="a") we want that name="a" to appear on the widget
-                    if el._meta or getattr(widget, "_react_meta", {}):
-                        widget._react_meta = {**getattr(widget, "_react_meta", {}), **el._meta}
+                    existing_meta = getattr(widget, "_react_meta", None) or {}
+                    if el._meta or existing_meta:
+                        _set_widget_meta(widget, {**existing_meta, **el._meta})
 
                     if el.is_shared:
                         self._shared_widgets[el] = widget
@@ -3141,8 +3156,9 @@ class _RenderContextFast(_RenderContext):
                     child_context.root_element_next = None
                     # merge the meta of the component element onto the root widget,
                     # e.g. SomeComponent().meta(name="a") should appear on the widget
-                    if el._meta or getattr(widget, "_react_meta", {}):
-                        widget._react_meta = {**getattr(widget, "_react_meta", {}), **el._meta}
+                    existing_meta = getattr(widget, "_react_meta", None) or {}
+                    if el._meta or existing_meta:
+                        _set_widget_meta(widget, {**existing_meta, **el._meta})
 
                     if el.is_shared:
                         self._shared_widgets[el] = widget

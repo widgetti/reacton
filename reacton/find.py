@@ -1,21 +1,109 @@
 import collections.abc
 import time
-from typing import Callable, Generic, List, Set, Type, TypeVar, cast
+from typing import Any, Callable, Generic, Iterable, List, Optional, Set, Tuple, Type, TypeVar, Union, cast
 
 from ipywidgets import Widget
 
-from .core import Element, _RenderContext
+from .core import Element, WidgetAdapter, _RenderContext, get_widget_adapter
 
 W = TypeVar("W")  # used for widgets
 X = TypeVar("X")  # used for widgets
 
 
-def pretty_print(widget: Widget, indent=0, indent_size=2):
+def _is_widget(value: Any, adapter: Optional[WidgetAdapter]) -> bool:
+    return isinstance(value, Widget) or (adapter is not None and adapter.owns_widget(value))
+
+
+def _widget_class(widget: Any, adapter: Optional[WidgetAdapter]) -> type:
+    if adapter is not None and adapter.owns_widget(widget):
+        get_cls = getattr(adapter, "widget_class", None)
+        if get_cls is not None:
+            cls = get_cls(widget)
+            if isinstance(cls, type):
+                return cls
+    if isinstance(widget, Widget):
+        return type(widget)
+    schema = getattr(widget, "_schema", None)
+    state = getattr(widget, "_state", None)
+    if schema is not None and isinstance(state, dict):
+        cls = getattr(schema, "cls", None)
+        if isinstance(cls, type):
+            return cls
+    return type(widget)
+
+
+def _matches_widget_class(widget: Any, widget_class: Union[Type[Any], Tuple[Type[Any], ...]], adapter: Optional[WidgetAdapter]) -> bool:
+    if isinstance(widget, widget_class):
+        return True
+    if adapter is not None and adapter.owns_widget(widget):
+        return issubclass(_widget_class(widget, adapter), widget_class)
+    return False
+
+
+def _widget_keys(widget: Any, adapter: Optional[WidgetAdapter]) -> Iterable[str]:
+    if adapter is not None and adapter.owns_widget(widget):
+        get_keys = getattr(adapter, "widget_keys", None)
+        if get_keys is not None:
+            return get_keys(widget)
+    if isinstance(widget, Widget):
+        return widget.keys
+    keys = getattr(widget, "keys", None)
+    if keys and isinstance(keys, collections.abc.Iterable) and not isinstance(keys, (str, bytes)):
+        return keys
+    schema = getattr(widget, "_schema", None)
+    state = getattr(widget, "_state", None)
+    if schema is not None and isinstance(state, dict):
+        return tuple(state.keys())
+    if hasattr(widget, "children"):
+        return ("children",)
+    return ()
+
+
+def _widget_repr_keys(widget: Any, adapter: Optional[WidgetAdapter]) -> List[str]:
+    if adapter is not None and adapter.owns_widget(widget):
+        get_repr_keys = getattr(adapter, "widget_repr_keys", None)
+        if get_repr_keys is not None:
+            return list(get_repr_keys(widget))
+    if isinstance(widget, Widget):
+        return list(widget._repr_keys())
+    repr_keys = getattr(widget, "_repr_keys", None)
+    if callable(repr_keys):
+        return list(repr_keys())
+    return list(_widget_keys(widget, adapter))
+
+
+def pretty_print(widget: Widget, indent=0, indent_size=2, _seen: Optional[Set[int]] = None):
+    adapter = get_widget_adapter()
+    seen = _seen if _seen is not None else set()
+    name = _widget_class(widget, adapter).__name__
+    widget_id = id(widget)
+    if widget_id in seen:
+        return f"{name}(...)"
+    seen.add(widget_id)
+
     def format_arg(value):
-        if isinstance(value, Widget):
-            return pretty_print(value, indent + 1, indent_size)
+        if _is_widget(value, adapter):
+            return pretty_print(value, indent + 1, indent_size, _seen=seen)
         if isinstance(value, list):
-            return "[" + ", ".join(format_arg(v) for v in value) + "]"
+            val_id = id(value)
+            if val_id in seen:
+                return "[...]"
+            seen.add(val_id)
+            try:
+                return "[" + ", ".join(format_arg(v) for v in value) + "]"
+            finally:
+                seen.discard(val_id)
+        if isinstance(value, tuple):
+            val_id = id(value)
+            if val_id in seen:
+                return "(...)"
+            seen.add(val_id)
+            try:
+                items = ", ".join(format_arg(v) for v in value)
+                suffix = "," if len(value) == 1 else ""
+                return f"({items}{suffix})"
+            finally:
+                seen.discard(val_id)
         value_repr = repr(value)
         if len(value_repr) > 300:
             value_repr = value_repr[:50] + "..." + value_repr[-50:]
@@ -24,16 +112,18 @@ def pretty_print(widget: Widget, indent=0, indent_size=2):
     def format_kwarg(key, value):
         return f"{' ' * ((indent+1) * indent_size)}{key} = {format_arg(value)}"
 
-    name = type(widget).__name__
-    keys = list(widget._repr_keys())
-    if hasattr(widget, "_react_meta"):
-        keys += ["_react_meta"]
-    if "children" in keys:
-        keys.remove("children")
-        keys = keys + ["children"]
-    kwargs = [format_kwarg(key, getattr(widget, key)) for key in keys]
-    args_formatted = "".join([f"\n{arg}," for arg in kwargs])
-    return f"{name}({args_formatted}\n{' ' * (indent * indent_size)})"
+    try:
+        keys = _widget_repr_keys(widget, adapter)
+        if getattr(widget, "_react_meta", None) is not None and "_react_meta" not in keys:
+            keys += ["_react_meta"]
+        if "children" in keys:
+            keys.remove("children")
+            keys = keys + ["children"]
+        kwargs = [format_kwarg(key, getattr(widget, key, None)) for key in keys]
+        args_formatted = "".join([f"\n{arg}," for arg in kwargs])
+        return f"{name}({args_formatted}\n{' ' * (indent * indent_size)})"
+    finally:
+        seen.discard(widget_id)
 
 
 class Finder(collections.abc.Sequence, Generic[W]):
@@ -158,13 +248,16 @@ class Finder(collections.abc.Sequence, Generic[W]):
         return Finder([self.widgets[item]], queries, parent=self)
 
     def find(self, widget_class: Type[X] = Widget, **matches):
+        adapter = get_widget_adapter()
+
         def test(widget: Widget):
-            if isinstance(widget, widget_class):
+            if _matches_widget_class(widget, widget_class, adapter):
                 for name, expected in matches.items():
                     if not hasattr(widget, name) and name.startswith("meta_"):
                         meta_attr_name = name[5:]
-                        if hasattr(widget, "_react_meta") and meta_attr_name in widget._react_meta:  # type: ignore
-                            value = widget._react_meta[meta_attr_name]  # type: ignore
+                        meta = getattr(widget, "_react_meta", None)
+                        if isinstance(meta, dict) and meta_attr_name in meta:
+                            value = meta[meta_attr_name]
                         else:
                             return False
                     elif hasattr(widget, name):
@@ -181,50 +274,41 @@ class Finder(collections.abc.Sequence, Generic[W]):
         return Finder[X](cast(List[X], self._walk(test)), queries, parent=self)
 
     def _walk(self, f: Callable[[Element], bool]):
-        visited: Set[int] = set()
-        queue: List[Widget] = list()
-        visited = set([id(k) for k in self.widgets])
-        queue.extend(self.widgets)
+        adapter = get_widget_adapter()
+        visited: Set[int] = set([id(k) for k in self.widgets])
+        queue: List[Any] = list(self.widgets)
 
         found: List[Element] = []
 
+        def enqueue(el: Any) -> None:
+            if _is_widget(el, adapter) or isinstance(el, (list, tuple, dict)):
+                el_id = id(el)
+                if el_id not in visited:
+                    visited.add(el_id)
+                    queue.append(el)
+
         while queue:
             value = queue.pop(0)
-            if isinstance(value, Widget) and f(value):
-                found.append(value)
-            else:
-                if isinstance(value, Widget):
-                    widget = value
-                    for name in widget.keys:
-                        value = getattr(widget, name)
-                        if isinstance(value, Widget):
-                            if value not in visited:
-                                visited.add(value)
-                                queue.append(value)
-                        elif isinstance(value, (list, tuple)):
-                            for el in value:
-                                if isinstance(el, (Widget, list, dict)):
-                                    if id(el) not in visited:
-                                        visited.add(id(el))
-                                        queue.append(el)
-                        elif isinstance(value, dict):
-                            for name, el in value.items():
-                                if isinstance(el, (Widget, list, dict)):
-                                    if id(el) not in visited:
-                                        visited.add(id(el))
-                                        queue.append(el)
-                elif isinstance(value, list):
-                    for el in value:
-                        if isinstance(el, (Widget, list, dict)):
-                            if id(el) not in visited:
-                                visited.add(id(el))
-                                queue.append(el)
-                elif isinstance(value, dict):
-                    for name, el in value.items():
-                        if isinstance(el, (Widget, list, dict)):
-                            if id(el) not in visited:
-                                visited.add(id(el))
-                                queue.append(el)
+            if _is_widget(value, adapter):
+                if f(value):
+                    found.append(value)
+                else:
+                    for name in _widget_keys(value, adapter):
+                        child = getattr(value, name, None)
+                        if _is_widget(child, adapter):
+                            enqueue(child)
+                        elif isinstance(child, (list, tuple)):
+                            for el in child:
+                                enqueue(el)
+                        elif isinstance(child, dict):
+                            for el in child.values():
+                                enqueue(el)
+            elif isinstance(value, (list, tuple)):
+                for el in value:
+                    enqueue(el)
+            elif isinstance(value, dict):
+                for el in value.values():
+                    enqueue(el)
 
         return found
 
